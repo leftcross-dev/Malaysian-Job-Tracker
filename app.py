@@ -48,6 +48,22 @@ def add_stale(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def saved(tab: str, msg: str, warn: str = "") -> None:
+    """After a database write: keep the message for the next run, then rerun so every view reloads."""
+    st.session_state[f"flash_{tab}"] = (msg, warn)
+    st.session_state["edit_gen"] = st.session_state.get("edit_gen", 0) + 1
+    st.rerun()
+
+
+def show_saved(tab: str) -> None:
+    """Show the message saved() left for this tab, once."""
+    msg, warn = st.session_state.pop(f"flash_{tab}", ("", ""))
+    if msg:
+        st.success(msg)
+    if warn:
+        st.warning(warn)
+
+
 # ------------------------------------------------------------------ data
 all_df = add_stale(db.fetch_all())
 
@@ -108,8 +124,40 @@ def card(col, title: str, subtitle: str):
     return box
 
 
-def render_dashboard(df: pd.DataFrame) -> None:
-    """KPI cards, trend/pipeline charts, status donut and a 'needs attention' list."""
+PERIODS = {"Day": ("D", 14, "today"), "Week": ("W-MON", 12, "this week"), "Month": ("MS", 12, "this month")}
+TOTALS = ["Applied", "Viewed", "Interview", "Offer"]
+
+
+def render_totals(box, df: pd.DataFrame) -> None:
+    """Totals of Applied/Viewed/Interview/Offer per day, week or month, dated by when the status was set."""
+    top, ctl = box.columns([3, 2], vertical_alignment="center")
+    top.markdown("**Jobs by status**")
+    per = ctl.segmented_control("Period", list(PERIODS), default="Week", key="totals_period",
+                                label_visibility="collapsed") or "Week"
+    freq, n, label = PERIODS[per]
+    box.caption(f"Applications that reached each status {label}, vs the previous {per.lower()}, "
+                f"and the last {n} {per.lower()}s. Dated by last update.")
+    today = pd.Timestamp(date.today())
+    start = {"Day": today, "Week": today - pd.Timedelta(days=today.weekday()),
+             "Month": today.replace(day=1)}[per]
+    periods = pd.date_range(end=start, periods=n, freq=freq)
+    d = df[df["status"].isin(TOTALS)].assign(d=pd.to_datetime(df["date_updated"]))
+    d["p"] = d["d"].dt.to_period({"Day": "D", "Week": "W", "Month": "M"}[per]).dt.start_time
+    grid = d.groupby(["p", "status"]).size().unstack(fill_value=0).reindex(index=periods, columns=TOTALS,
+                                                                           fill_value=0)
+    cols = box.columns(len(TOTALS))
+    for c, s in zip(cols, TOTALS):
+        now, prev = int(grid[s].iloc[-1]), int(grid[s].iloc[-2])
+        c.metric(f"{s} {label}", now, f"{now - prev:+d}" if now != prev else None)
+    long = grid.rename_axis("period").reset_index().melt("period", var_name="status", value_name="n")
+    fig = px.bar(long, x="period", y="n", color="status", barmode="group", color_discrete_map=CHART,
+                 category_orders={"status": TOTALS})
+    fig.update_xaxes(tickformat={"Day": "%d %b", "Week": "%d %b", "Month": "%b %Y"}[per])
+    box.plotly_chart(style_fig(fig, 230), width="stretch")
+
+
+def render_dashboard(df: pd.DataFrame, full_df: pd.DataFrame) -> None:
+    """KPI cards, status totals, pipeline and a 'needs attention' list."""
     counts = df["status"].value_counts().reindex(db.STATUSES, fill_value=0)
     added = pd.to_datetime(df["date_added"])
     today = pd.Timestamp(date.today())
@@ -134,10 +182,7 @@ def render_dashboard(df: pd.DataFrame) -> None:
         st.bar_chart(counts)
         return
     left, right = st.columns([2, 1])
-    box = card(left, "Applications over time", "New applications per week, coloured by current status")
-    wk = df.assign(week=added.dt.to_period("W").dt.start_time).groupby(["week", "status"]).size().reset_index(name="n")
-    box.plotly_chart(style_fig(px.bar(wk, x="week", y="n", color="status", color_discrete_map=CHART,
-                                      category_orders={"status": db.STATUSES}), 300), width="stretch")
+    render_totals(left.container(border=True), full_df)
     box = card(right, "Pipeline", "Where your applications stand")
     fdf = pd.DataFrame({"status": STAGES, "n": counts[STAGES].values})
     fig = px.bar(fdf, x="n", y="status", orientation="h", color="status", text="n", color_discrete_map=CHART)
@@ -145,14 +190,7 @@ def render_dashboard(df: pd.DataFrame) -> None:
     fig.update_layout(showlegend=False)
     box.plotly_chart(style_fig(fig, 300), width="stretch")
 
-    left, right = st.columns([1, 2])
-    box = card(left, "By status", "Share of all applications")
-    nz = counts[counts > 0]
-    fig = px.pie(names=nz.index, values=nz.values, hole=0.68, color=nz.index, color_discrete_map=CHART)
-    fig.update_traces(textinfo="none", sort=False)
-    fig.add_annotation(text=f"<b>{len(df)}</b><br>total", showarrow=False, font=dict(size=22))
-    box.plotly_chart(style_fig(fig, 300), width="stretch")
-    box = card(right, "Needs attention", f"Open applications untouched for {STALE_DAYS}+ days, oldest first")
+    box = card(st, "Needs attention", f"Open applications untouched for {STALE_DAYS}+ days, oldest first")
     if stale.empty:
         box.success("Nothing stale. Nice work.")
     else:
@@ -172,7 +210,7 @@ head.caption(f"All sources · {'all time' if days is None else 'last ' + choice}
 if dash_df.empty:
     st.info("No applications in this range yet. Add one, or use the Sync / Import tabs below.")
 else:
-    render_dashboard(dash_df)
+    render_dashboard(dash_df, all_df)
 
 # ------------------------------------------------------------------ sidebar filters
 with st.sidebar:
@@ -259,6 +297,7 @@ with tab_color:
     st.dataframe(styled(view.drop(columns=["id"])), width="stretch", hide_index=True)
 
 with tab_add:
+    show_saved("add")
     with st.form("add", clear_on_submit=True):
         c1, c2 = st.columns(2)
         pos, comp = c1.text_input("Position *"), c2.text_input("Company *")
@@ -269,13 +308,13 @@ with tab_add:
             if not pos.strip() or not comp.strip():
                 st.error("Position and company are required.")
             elif db.add_application(pos, comp, loc, status, notes, url):
-                st.success("Added.")
-                st.rerun()
+                saved("add", f"Added {pos.strip()} at {comp.strip()}.")
             else:
                 st.warning("That position + company already exists.")
 
 # ------------------------------------------------------------------ import
 with tab_import:
+    show_saved("import")
     src = st.radio("Source", ["Upload file", "Google Sheets URL", "Google Sheets API (advanced)"], horizontal=True)
     try:
         if src == "Upload file":
@@ -331,22 +370,22 @@ with tab_import:
             else:
                 prep = importer.prepare_rows(df, mapping)
                 inserted, dupes = db.bulk_insert(prep.rows)
-                st.success(f"✅ {inserted} imported · {dupes} duplicates skipped · {prep.invalid} invalid rows "
-                           f"(missing position/company) · {prep.blank} blank rows ignored")
-                if prep.unknown_status:
-                    st.warning("Unknown statuses mapped to 'None': " +
-                               ", ".join(f"'{k}' ×{v}" for k, v in prep.unknown_status.items()))
                 del st.session_state["imp_df"]
-                st.button("Refresh table")
+                saved("import", f"✅ {inserted} imported · {dupes} duplicates skipped · {prep.invalid} invalid rows "
+                      f"(missing position/company) · {prep.blank} blank rows ignored",
+                      "Unknown statuses mapped to 'None': " +
+                      ", ".join(f"'{k}' ×{v}" for k, v in prep.unknown_status.items())
+                      if prep.unknown_status else "")
 
 # ------------------------------------------------------------------ auto-sync
 with tab_js:
-    st.markdown("**Sync from JobStreet, Hiredly or MauKerja in 3 steps**\n\n"
+    st.markdown("**Sync from JobStreet, Hiredly, MauKerja or LinkedIn in 3 steps**\n\n"
                 "1. Open your applications page (JobStreet: *Activity → Applied*, Hiredly: *Job Activity → "
-                "Application Status*, MauKerja: your applied jobs list).\n"
+                "Application Status*, MauKerja: your applied jobs list, LinkedIn: *My Jobs → Applied*).\n"
                 "2. Press **Ctrl+A**, then **Ctrl+C** (Mac: Cmd+A, Cmd+C).\n"
                 "3. Paste below and click **Import / update**. Repeat for page 2 or other tabs.")
-    raw = st.text_area("Paste copied page here", height=140, key="js_raw")
+    show_saved("sync")
+    raw = st.text_area("Paste copied page here", height=140, key=f"js_raw_{st.session_state.get('edit_gen', 0)}")
     if raw.strip():
         site, parsed = importer.parse_activity(raw)
         if not parsed:
@@ -359,7 +398,8 @@ with tab_js:
                        "so your own Interview/Offer/Reject statuses are never overwritten.")
             if st.button("Import / update", type="primary"):
                 n_new, n_upd, n_same = db.upsert_captured(parsed)
-                st.success(f"{n_new} new · {n_upd} status updated · {n_same} unchanged. Open the Edit tab to see them.")
+                saved("sync", f"{site}: {n_new} new · {n_upd} status updated · {n_same} unchanged. "
+                      "The dashboard and Edit tab are up to date.")
 
 # ------------------------------------------------------------------ export
 with tab_export:

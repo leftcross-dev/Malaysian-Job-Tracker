@@ -9,7 +9,7 @@ A local job application tracker for job seekers in Malaysia. Built with Streamli
 - Editable table with status dropdown and colored rows
 - Dashboard with KPIs, weekly trend, pipeline and stale applications
 - Filters by status, company and location, plus search
-- Sync from JobStreet, Hiredly and MauKerja by copy and paste
+- Sync from JobStreet, Hiredly, MauKerja and LinkedIn by copy and paste
 - Import from Excel, CSV or Google Sheets with column mapping
 - Duplicate protection on position and company
 - Export to Excel or CSV
@@ -32,7 +32,7 @@ The app opens at `http://localhost:8501`. The database `applications.db` is crea
 ## Usage
 
 **Sync from a job portal**
-1. Open your applied jobs page (JobStreet, Hiredly or MauKerja).
+1. Open your applied jobs page (JobStreet, Hiredly, MauKerja or LinkedIn *My Jobs → Applied*).
 2. Press Ctrl+A, then Ctrl+C.
 3. Paste into the **Sync** tab and click **Import / update**.
 

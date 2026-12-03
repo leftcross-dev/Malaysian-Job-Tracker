@@ -7,7 +7,7 @@ import json
 import re
 import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
@@ -458,10 +458,86 @@ def parse_maukerja_applications(raw: str) -> list[dict[str, Any]]:
     return rows
 
 
+# ---------- LinkedIn "My Jobs > Applied" page ----------
+_LI_APPLIED = re.compile(r"^Applied\s+(\d+)\s*(mo|months?|yr|years?|y|w|weeks?|d|days?|h|hours?|m|min|minutes?)"
+                         r"\s+ago$", re.I)
+_LI_JOB = re.compile(r"^\[(.+)\]\((https?://[^)\s]*linkedin\.com/[^)\s]+)\)$")
+_LI_STATUS = [
+    (re.compile(r"application viewed|resume downloaded", re.I), "Viewed"),
+    (re.compile(r".*interview.*", re.I), "Interview"),
+    (re.compile(r"not selected|no longer (being considered|under consideration)|application (rejected|declined)|"
+                r"not moving forward", re.I), "Reject or Expired"),
+]
+_LI_DAYS = {"mo": 30, "mon": 30, "yr": 365, "y": 365, "yea": 365, "w": 7, "wee": 7, "d": 1, "day": 1}
+
+
+def _li_date(n: int, unit: str) -> str:
+    """Turn LinkedIn's relative "3mo ago" into an approximate ISO date."""
+    u = unit.lower()
+    days = _LI_DAYS.get(u[:3], _LI_DAYS.get(u[:2], _LI_DAYS.get(u[:1], 0)))
+    return (datetime.now() - timedelta(days=n * days)).date().isoformat()
+
+
+def _li_title(t: str) -> tuple[str, str]:
+    """Clean a title line; returns (title, url). Copied text doubles badged titles:
+    "AI Engineer (Verified job)AI Engineer"."""
+    m = _LI_JOB.match(t)
+    url = m.group(2) if m else ""
+    t = m.group(1) if m else t
+    t = re.sub(r"\s*\((Verified job|Promoted)\)\s*", "", t).strip()
+    half = len(t) // 2
+    if len(t) % 2 == 0 and t[:half] == t[half:]:
+        t = t[:half]
+    return t.strip(), url
+
+
+def parse_linkedin_applications(raw: str) -> list[dict[str, Any]]:
+    """Parse text copied from LinkedIn's My Jobs > Applied page.
+
+    Each card reads: title, "Company · Location (Workplace)", "Applied 3h ago", then optional lines such
+    as "(Posted 3h ago)", "(No longer accepting applications)", "Application viewed". The "Applied" line
+    anchors the parse; dates are approximate because LinkedIn only shows relative times.
+    """
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    anchors = [k for k, ln in enumerate(lines) if _LI_APPLIED.match(ln)]
+    rows: list[dict[str, Any]] = []
+    for n, k in enumerate(anchors):
+        # Company line holds " · "; look a few lines back in case of extra badges in between.
+        ci = next((j for j in range(k - 1, max(k - 4, 0), -1) if "·" in lines[j]), None)
+        if ci is None or ci < 1:
+            continue
+        title, url = _li_title(lines[ci - 1])
+        company, _, location = (p.strip() for p in lines[ci].partition("·"))
+        workplace = ""
+        wm = re.search(r"\s*\((On-site|Remote|Hybrid)\)$", location, re.I)
+        if wm:
+            workplace, location = wm.group(1), location[:wm.start()].strip()
+        am = _LI_APPLIED.match(lines[k])
+        day = _li_date(int(am.group(1)), am.group(2))
+        end = anchors[n + 1] - 2 if n + 1 < len(anchors) else len(lines)
+        status, status_raw, closed = "Applied", "", False
+        for b in lines[k + 1:end]:
+            if re.fullmatch(r"\(?no longer accepting applications\)?", b, re.I):
+                closed = True
+                continue
+            hit = next((st for pat, st in _LI_STATUS if pat.fullmatch(b)), None)
+            if hit and not status_raw:
+                status, status_raw = hit, b
+        if not title or not company:
+            continue
+        note = " | ".join(x for x in ["LinkedIn: " + (status_raw or "applied")
+                                       + (" (no longer accepting applications)" if closed else ""), workplace] if x)
+        rows.append({"position": title, "company": company, "location": location, "status": status,
+                     "notes": note, "job_url": url, "date": day})
+    return rows
+
+
 def parse_activity(raw: str) -> tuple[str, list[dict[str, Any]]]:
     """Detect the source site from the copied text and parse it. Returns (site, rows)."""
     if "maukerja.my/" in raw:
         return "MauKerja", parse_maukerja_applications(raw)
+    if "linkedin.com/" in raw or re.search(r"^\s*Applied\s+\d+\s*[a-z]+\s+ago\s*$", raw, re.I | re.M):
+        return "LinkedIn", parse_linkedin_applications(raw)
     if re.search(r"applied on:?\s*\d{1,2}/\d{1,2}/\d{4}", raw, re.I) or "Application Status" in raw \
             or "hiredly.com/" in raw:
         return "Hiredly", parse_hiredly_applications(raw)
