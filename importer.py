@@ -426,6 +426,8 @@ def parse_maukerja_applications(raw: str) -> list[dict[str, Any]]:
     """
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
     starts = [k for k, ln in enumerate(lines) if _MK_JOB.match(ln)]
+    if not starts:
+        return _parse_maukerja_plain(lines)
     rows: list[dict[str, Any]] = []
     for n, st in enumerate(starts):
         m = _MK_JOB.match(lines[st])
@@ -455,6 +457,50 @@ def parse_maukerja_applications(raw: str) -> list[dict[str, Any]]:
                                        + (" (job ad expired)" if expired else ""), salary, jobtype] if x)
         rows.append({"position": m.group(1).strip(), "company": company, "location": location,
                      "status": status, "notes": note, "job_url": m.group(2), "date": None})
+    return rows
+
+
+_MK_SALARY_TEXT = re.compile(r".*(per month|per hour|per year|not disclosed|negotiable).*", re.I)
+
+
+def _mk_note(status: str, expired: bool, salary: str, jobtype: str) -> str:
+    return " | ".join(x for x in ["MauKerja: " + ("Submitted" if status == "Applied" else status)
+                                   + (" (job ad expired)" if expired else ""), salary, jobtype] if x)
+
+
+def _parse_maukerja_plain(lines: list[str]) -> list[dict[str, Any]]:
+    """Plain-text copy (no links): each card is title, company, salary, job type, [location], status.
+
+    The status line ("Submitted") closes a card. Title and company are the two lines right before the
+    first salary/job-type line, so buttons or headings left over from the previous card are skipped.
+    """
+    rows: list[dict[str, Any]] = []
+    buf: list[str] = []
+    for ln in lines:
+        sm = _MK_STATUS.fullmatch(ln)
+        if not sm:
+            buf.append(ln)
+            continue
+        expired = bool(sm.group(1)) or any(b.lower() == "expired" for b in buf)
+        card = [b for b in buf if b.lower() != "expired"]
+        buf = []
+        is_meta = [bool(_MK_MONEY.match(b) or _MK_SALARY_TEXT.fullmatch(b) or _MK_TYPE.fullmatch(b)) for b in card]
+        p = is_meta.index(True) if True in is_meta else None
+        if p is not None and p >= 2:
+            title, company = card[p - 2], card[p - 1]
+            rest = card[p:]
+            salary = next((b for b in rest if _MK_MONEY.match(b) or _MK_SALARY_TEXT.fullmatch(b)), "")
+            jobtype = next((b for b in rest if _MK_TYPE.fullmatch(b)), "")
+            location = next((b for b, meta in zip(rest, is_meta[p:]) if not meta), "")
+        elif p is None and len(card) >= 2:
+            tail = card[-3:] if len(card) >= 3 else card[-2:]
+            title, company, location = tail[0], tail[1], tail[2] if len(tail) == 3 else ""
+            salary = jobtype = ""
+        else:
+            continue
+        status = _MK_MAP[sm.group(2).lower()]
+        rows.append({"position": title, "company": company, "location": location, "status": status,
+                     "notes": _mk_note(status, expired, salary, jobtype), "job_url": "", "date": None})
     return rows
 
 
@@ -541,4 +587,6 @@ def parse_activity(raw: str) -> tuple[str, list[dict[str, Any]]]:
     if re.search(r"applied on:?\s*\d{1,2}/\d{1,2}/\d{4}", raw, re.I) or "Application Status" in raw \
             or "hiredly.com/" in raw:
         return "Hiredly", parse_hiredly_applications(raw)
+    if re.search(r"^\s*(Expired\s*)?Submitted\s*$", raw, re.I | re.M):  # MauKerja plain-text copy
+        return "MauKerja", parse_maukerja_applications(raw)
     return "JobStreet", parse_jobstreet_activity(raw)

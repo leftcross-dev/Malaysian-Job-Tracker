@@ -80,7 +80,7 @@ div[data-testid="stVerticalBlockBorderWrapper"] {border-radius: 12px;}
 </style>""", unsafe_allow_html=True)
 
 CHART = {**COLORS, "Reject or Expired": "#ef4444", "None": "#6b7280"}  # brighter reds/greys for dark charts
-RANGES = {"1M": 30, "3M": 90, "6M": 180, "All": None}
+RANGES = {"1 month": 30, "3 months": 90, "6 months": 180, "All": None}
 STAGES = ["Applied", "Viewed", "Interview", "Offer", "Reject or Expired"]
 
 
@@ -132,7 +132,7 @@ def render_totals(box, df: pd.DataFrame) -> None:
     """Totals of Applied/Viewed/Interview/Offer per day, week or month, dated by when the status was set."""
     top, ctl = box.columns([3, 2], vertical_alignment="center")
     top.markdown("**Jobs by status**")
-    per = ctl.segmented_control("Period", list(PERIODS), default="Week", key="totals_period",
+    per = ctl.segmented_control("Period", list(PERIODS), default="Day", key="totals_period",
                                 label_visibility="collapsed") or "Week"
     freq, n, label = PERIODS[per]
     box.caption(f"Applications that reached each status {label}, vs the previous {per.lower()}, "
